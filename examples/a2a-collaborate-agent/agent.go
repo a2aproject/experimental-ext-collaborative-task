@@ -254,6 +254,8 @@ func formatMessage(msg *a2a.Message) string {
 			} else {
 				lines = append(lines, fmt.Sprintf("[%s] (status update)", sender))
 			}
+		case "application/vnd.a2a.task-artifact-update+json":
+			lines = append(lines, fmt.Sprintf("[%s] (artifact update)", sender))
 		default:
 			switch v := part.Content.(type) {
 			case a2a.Text:
