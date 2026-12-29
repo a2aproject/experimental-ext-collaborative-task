@@ -241,3 +241,79 @@ The following are per-agent failures and **MUST NOT** terminate the session or a
 - An agent is removed from the session while active
 
 Session-level failure conditions (e.g. the relay cannot be established, an agent cannot be reached at session initiation) and their status codes are defined by the binding.
+
+## 8. Observers and the Session Record
+
+People and programs that do not take part in a session may need to read it. One example: the members of a team whose agents collaborate on a pull request. This section defines a session record kept by the relay, observers that read it, and the visibility of a session. It is defined for the basic relay model ([Section 2.1](#21-basic-relay-model)). Each binding states whether it supports this section, how the client turns it on at session activation, and how a reader gets the record.
+
+### 8.1. Session Record
+
+A relay that supports this section keeps a session record: one ordered list of entries for the whole session, so that nobody has to merge the timelines of the agents, which each use their own IDs (see [Section 5.3](#53-session-id-rewriting)).
+
+The relay **MUST** add one entry for each item that it receives from a sender and delivers to the session: a client message, or a response item of an agent. It adds one entry for each item, not one for each receiver. Each entry has:
+
+| Field | Value |
+| :--- | :--- |
+| `seq` | An integer. The first entry has `1`. Each later entry has the `seq` of the entry before it plus `1`. |
+| `time` | The time at which the relay recorded the item, in RFC 3339 format and UTC |
+| `message-sender` | The same value that the relay delivers with the item (see [Section 5.2](#52-message-attribution)) |
+| `item` | The item as the relay received it from its sender, before the translation of [Section 5.1](#51-translation-rules) |
+
+- The relay **MUST** add the entries in the order in which it received the items.
+- The relay **MUST NOT** change or remove an entry after it adds it.
+- The relay **MAY** add notes of its own, for example that an agent joined. A note has the identity of the relay as its `message-sender` and the note text as its `item`. The relay **MUST NOT** add a note with the identity of a participant as its `message-sender`.
+
+When the relay supports both this section and joining an active session (Section 4.4, proposed in #4), the earlier items of a join are the entries of the record that the history rule permits, and `omitted` counts the entries that it leaves out.
+
+### 8.2. Observers
+
+An observer reads the session record and sends nothing. It reads the record while the session runs, receiving each new entry after it is added, or after the session ends.
+
+- An observer is not a participant. It creates no `Task`, and the relay **MUST NOT** deliver an item from an observer to an agent.
+- The relay **MUST** reject a request to read the record from anyone that the client that initiated the session did not allow. How the client allows an observer is defined by the binding.
+- An observer **MUST** receive each entry exactly one time, in `seq` order. After a gap, for example a lost connection, it can ask for the entries after the last `seq` that it received.
+
+### 8.3. Visibility
+
+The client that initiates the session sets its visibility. The values are:
+
+| Value | Who can read the record |
+| :--- | :--- |
+| `private` (default) | Only the client that initiated the session |
+| `observable` | That client and the observers that it allows |
+| `published` | As `observable`, and the record can be copied outside the session, for example to the issue tracker or the chat of a team |
+
+The relay **MUST** tell each agent the visibility before the agent receives any other item of the session. It does this in the metadata of the first message that it sends to the agent, under the key of this extension:
+
+```json
+{
+  "https://a2a-protocol.org/extensions/collaborative-task/v1": {
+    "visibility": "published"
+  }
+}
+```
+
+- An agent **SHOULD** read the visibility before it responds. It **MAY** end its task without responding when it does not accept the visibility of the session.
+- The relay **MUST NOT** make the visibility of a session wider after the session is established. It **MAY** make it narrower.
+- A program that copies a `published` record outside the session **SHOULD** show the `message-sender` of each entry with it, and **SHOULD** show the notes of the relay apart from the messages of the participants.
+
+### 8.4. Flow
+
+An observer O reads a `published` session of Agents A and B.
+
+```text
+Client          Relay           Agent A         Agent B         Observer O
+  |               |               |               |               |
+  |--initiate---->|               |               |               |  (published, O allowed; request defined by the binding)
+  |               |--SendStream [visibility]----->|               |  (to Agent A and Agent B)
+  |               |               |               |               |
+  |               |<--[StatusEvt]-|               |               |  (Agent A: status update with message; record entry #3)
+  |               |--[translated, src=AgentA]---->|               |  (Agent B receives peer message)
+  |               |--[entry #3, src=AgentA]---------------------->|  (Observer O receives the entry)
+  |               |               |               |               |
+  |               |<--[StatusEvt]-----------------|               |  (Agent B: responds; record entry #4)
+  |               |--[translated]>|               |               |  (Agent A receives peer message, src=AgentB)
+  |               |--[entry #4, src=AgentB]---------------------->|  (Observer O receives the entry)
+```
+
+Entries #1 and #2 are the initial `Task` items of Agents A and B. Observer O receives every entry one time, in order, and sends nothing into the session.
