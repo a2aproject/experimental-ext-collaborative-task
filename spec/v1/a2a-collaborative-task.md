@@ -263,7 +263,7 @@ The relay **MUST** add one entry for each item that it receives from a sender an
 - The relay **MUST NOT** change or remove an entry after it adds it.
 - The relay **MAY** add notes of its own, for example that an agent joined. A note has the identity of the relay as its `message-sender` and the note text as its `item`. The relay **MUST NOT** add a note with the identity of a participant as its `message-sender`.
 
-When the relay supports both this section and joining an active session (Section 4.4, proposed in #4), the earlier items of a join are the entries of the record that the history rule permits, and `omitted` counts the entries that it leaves out.
+When the relay supports both this section and joining an active session (Section 4.4, proposed in #4), the record does not change what a join sends: Section 4.4 alone defines the earlier items, the `messages` and `omitted`. The record holds each item before translation and also holds the relay's notes, while a join sends each item in the form for delivery and never a note as an item.
 
 ### 8.2. Observers
 
