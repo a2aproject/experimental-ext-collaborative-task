@@ -36,7 +36,7 @@ The collaborative task extension builds on shared task: from each agent's perspe
 
 | Example | Description |
 | :------ | :---------- |
-| [`examples/a2a-collaborate`](examples/a2a-collaborate/) | CLI plugin that opens a collaborative session with multiple agents over standard A2A gRPC, acting as the relay |
+| [`examples/a2a-collaborate`](examples/a2a-collaborate/) | CLI plugin that opens a collaborative session with multiple agents over standard A2A gRPC, acting as the relay; can keep a session record for observers |
 | [`examples/a2a-collaborate-agent`](examples/a2a-collaborate-agent/) | Go agent that participates in collaborative sessions — four specialist roles (orders, inventory, shipping, generic) with LLM-driven tool dispatch |
 
 ## Transport Bindings

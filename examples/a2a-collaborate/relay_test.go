@@ -16,8 +16,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"iter"
 	"net"
+	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
@@ -179,5 +181,120 @@ func TestTwoAgentsHearEachOther(t *testing.T) {
 	ext, _ := a.firstMeta[sharedTaskExt].(map[string]any)
 	if ext["message-sender"] != "client" {
 		t.Errorf("the client's message reached AgentA with metadata %v, want message-sender client", a.firstMeta)
+	}
+}
+
+// TestPublishedSessionWithObserver runs a whole session: two agents, a
+// published record and one observer that follows it live.
+func TestPublishedSessionWithObserver(t *testing.T) {
+	a, ca := startAgent(t, "AgentA")
+	b, cb := startAgent(t, "AgentB")
+
+	relay := NewRelay(context.Background(), []agentClient{ca, cb}, false, "text")
+	relay.visibility = VisibilityPublished
+	obs := httptest.NewServer(&observerServer{rec: relay.record, visibility: VisibilityPublished, observers: []observer{{"team", "t0ken"}}})
+	defer obs.Close()
+
+	done := make(chan struct{})
+	go func() { relay.Run("Please look at order ORD-1001."); close(done) }()
+
+	// The observer follows the record from the start.
+	resp := get(t, obs.URL+"/record?after=0&follow=1", "t0ken")
+	defer resp.Body.Close()
+	followed := make(chan []Entry, 1)
+	go func() { followed <- readEntries(t, resp, 1000) }()
+
+	// Both agents speak, and each hears the other.
+	waitFor(t, "both agents to receive the other's line", func() bool {
+		for _, ag := range []*scriptedAgent{a, b} {
+			ag.mu.Lock()
+			n := len(ag.got)
+			ag.mu.Unlock()
+			if n < 2 { // the other's Task and its status update
+				return false
+			}
+		}
+		return true
+	})
+	relay.cancel()
+	<-done
+
+	// Section 8.3: each agent got the visibility with its first message.
+	for _, ag := range []*scriptedAgent{a, b} {
+		ext, _ := ag.firstMeta[collabTaskExt].(map[string]any)
+		if ext["visibility"] != "published" {
+			t.Errorf("%s: first message metadata = %v, want visibility published", ag.name, ag.firstMeta)
+		}
+		ag.mu.Lock()
+		for _, m := range ag.got {
+			if s := senderOf(m); s == "" || s == ag.name {
+				t.Errorf("%s received an item with message-sender %q", ag.name, s)
+			}
+		}
+		ag.mu.Unlock()
+	}
+
+	// Section 8.1: one entry per item, seq 1, 2, 3, ... in the order received.
+	entries, _, closed := relay.record.After(0)
+	if !closed {
+		t.Fatal("record not closed at the end of the session")
+	}
+	count := map[string]int{}
+	for i, e := range entries {
+		if e.Seq != int64(i+1) {
+			t.Fatalf("entry %d has seq %d", i, e.Seq)
+		}
+		count[e.Sender]++
+	}
+	if entries[0].Sender != "client" {
+		t.Errorf("entry 1 is from %q, want the client's first message", entries[0].Sender)
+	}
+	var first a2a.Message
+	if err := json.Unmarshal(entries[0].Item, &first); err != nil || extractMessageText(&first) != "Please look at order ORD-1001." {
+		t.Errorf("entry 1 item = %s, want the client's message as it was sent", entries[0].Item)
+	}
+	if count["client"] != 1 {
+		t.Errorf("client message recorded %d times, want once (not once per agent)", count["client"])
+	}
+	if count["AgentA"] != 2 || count["AgentB"] != 2 {
+		t.Errorf("agent entries = %v, want 2 each (Task and status update)", count)
+	}
+	if last := entries[len(entries)-1]; last.Sender != "relay" || string(last.Item) != `"session closed"` {
+		t.Errorf("last entry = %+v, want the relay's note that the session closed", last)
+	}
+
+	// Section 8.2: the observer received every entry exactly once, in order.
+	select {
+	case got := <-followed:
+		if len(got) != len(entries) {
+			t.Fatalf("observer got %d entries, record has %d", len(got), len(entries))
+		}
+		for i := range got {
+			if got[i].Seq != entries[i].Seq || string(got[i].Item) != string(entries[i].Item) {
+				t.Fatalf("observer entry %d differs from the record", i)
+			}
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("observer stream did not end with the session")
+	}
+}
+
+// TestPrivateSessionIsDefault checks that a session is private unless the client
+// says otherwise, and that the agents are told so.
+func TestPrivateSessionIsDefault(t *testing.T) {
+	a, ca := startAgent(t, "AgentA")
+	relay := NewRelay(context.Background(), []agentClient{ca}, false, "text")
+	done := make(chan struct{})
+	go func() { relay.Run("hi"); close(done) }()
+	waitFor(t, "the agent's first message", func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return a.firstMeta != nil
+	})
+	relay.cancel()
+	<-done
+	ext, _ := a.firstMeta[collabTaskExt].(map[string]any)
+	if ext["visibility"] != "private" {
+		t.Fatalf("visibility = %v, want private by default", ext["visibility"])
 	}
 }
