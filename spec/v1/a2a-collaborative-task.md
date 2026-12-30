@@ -307,13 +307,13 @@ Client          Relay           Agent A         Agent B         Observer O
   |--initiate---->|               |               |               |  (published, O allowed; request defined by the binding)
   |               |--SendStream [visibility]----->|               |  (to Agent A and Agent B)
   |               |               |               |               |
-  |               |<--[StatusEvt]-|               |               |  (Agent A: status update with message; record entry #3)
+  |               |<--[StatusEvt]-|               |               |  (Agent A: status update with message; record entry #4)
   |               |--[translated, src=AgentA]---->|               |  (Agent B receives peer message)
-  |               |--[entry #3, src=AgentA]---------------------->|  (Observer O receives the entry)
+  |               |--[entry #4, src=AgentA]---------------------->|  (Observer O receives the entry)
   |               |               |               |               |
-  |               |<--[StatusEvt]-----------------|               |  (Agent B: responds; record entry #4)
+  |               |<--[StatusEvt]-----------------|               |  (Agent B: responds; record entry #5)
   |               |--[translated]>|               |               |  (Agent A receives peer message, src=AgentB)
-  |               |--[entry #4, src=AgentB]---------------------->|  (Observer O receives the entry)
+  |               |--[entry #5, src=AgentB]---------------------->|  (Observer O receives the entry)
 ```
 
-Entries #1 and #2 are the initial `Task` items of Agents A and B. Observer O receives every entry one time, in order, and sends nothing into the session.
+Entry #1 is the client's first message, and entries #2 and #3 are the initial `Task` items of Agents A and B. Observer O receives every entry one time, in order, and sends nothing into the session.
