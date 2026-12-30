@@ -31,6 +31,13 @@ type Relay struct {
 	cancel context.CancelFunc
 	debug  bool
 	output string // "text" or "jsonl"
+
+	senders sync.WaitGroup // the goroutines that send queued items to each agent
+
+	// Observers and the session record (spec Section 8).
+	record     *Record    // every item delivered to the session, in order
+	visibility Visibility // sent to each agent with its first message
+	clientName string     // message-sender of the client's messages
 }
 
 type agentClient struct {
@@ -45,11 +52,14 @@ type agentClient struct {
 func NewRelay(ctx context.Context, agents []agentClient, debug bool, output string) *Relay {
 	ctx, cancel := context.WithCancel(ctx)
 	return &Relay{
-		agents: agents,
-		ctx:    ctx,
-		cancel: cancel,
-		debug:  debug,
-		output: output,
+		agents:     agents,
+		ctx:        ctx,
+		cancel:     cancel,
+		debug:      debug,
+		output:     output,
+		record:     NewRecord("relay", nil),
+		visibility: VisibilityPrivate,
+		clientName: "client",
 	}
 }
 
@@ -83,21 +93,28 @@ func (r *Relay) Run(initialMsg string) {
 	}()
 
 	<-r.ctx.Done()
-	close(output)
+	// Wait for the agent readers and senders before closing output: they may still write to it.
 	wg.Wait()
+	r.senders.Wait()
+	_, _ = r.record.Note("session closed")
+	r.record.Close()
+	close(output)
 }
 
 func (r *Relay) Broadcast(text string) {
-	for _, agent := range r.agents {
-		req := &a2a.SendMessageRequest{
-			Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart(text)),
-		}
-		if agent.taskID != "" {
-			req.Message.TaskID = agent.taskID
-		}
-		if agent.contextID != "" {
-			req.Message.ContextID = agent.contextID
-		}
+	// The client's message, as it is delivered: one record entry, not one per agent.
+	clientMsg := func() *a2a.Message {
+		m := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart(text))
+		m.Metadata = map[string]any{sharedTaskExt: map[string]any{"message-sender": r.clientName}}
+		return m
+	}
+	if _, err := r.record.Add(r.clientName, clientMsg()); err != nil {
+		return // the session has ended
+	}
+	for i := range r.agents {
+		agent := &r.agents[i] // not a copy, for the same reason
+		// The agent's task and context IDs are set when the item is sent (see readAndRelay).
+		req := &a2a.SendMessageRequest{Message: clientMsg()}
 		select {
 		case agent.queue <- req:
 		case <-r.ctx.Done():
@@ -115,15 +132,32 @@ func (r *Relay) readAndRelay(idx int, output chan<- string) {
 	case <-r.ctx.Done():
 		return
 	}
+	// The agent learns the visibility before any other item of the session.
+	firstReq = &a2a.SendMessageRequest{Message: withVisibility(firstReq.Message, r.visibility)}
+	defer func() {
+		if r.ctx.Err() == nil {
+			_, _ = r.record.Note(agent.name + " left the session")
+		}
+	}()
 
+	r.senders.Add(1)
 	go func() {
-		<-agent.taskReady
+		defer r.senders.Done()
+		select {
+		case <-agent.taskReady:
+		case <-r.ctx.Done():
+			return
+		}
+		// Written by this agent's reader before it closed taskReady, so safe to read now.
+		// Items queued before the task was known get the right IDs here, at send time.
+		taskID, contextID := r.agents[idx].taskID, r.agents[idx].contextID
 		for {
 			select {
 			case req := <-agent.queue:
-				// task ID and context ID are already set correctly at enqueue time
+				req.Message.TaskID = taskID
+				req.Message.ContextID = contextID
 				_, err := agent.client.SendMessage(r.ctx, req)
-				if err != nil {
+				if err != nil && r.ctx.Err() == nil {
 					output <- fmt.Sprintf("[System]: relay error to %s: %v", agent.name, err)
 				}
 			case <-r.ctx.Done():
@@ -139,7 +173,7 @@ func (r *Relay) readAndRelay(idx int, output chan<- string) {
 			return
 		}
 
-		if task, ok := event.(*a2a.Task); ok {
+		if task, ok := event.(*a2a.Task); ok && r.agents[idx].taskID == "" {
 			r.agents[idx].taskID = task.ID
 			r.agents[idx].contextID = task.ContextID
 			close(agent.taskReady)
@@ -158,10 +192,15 @@ func (r *Relay) readAndRelay(idx int, output chan<- string) {
 
 		relayReq := translateEventToRequest(event, agent.name)
 		if relayReq != nil {
-			for j, other := range r.agents {
+			// Record the item as the agent sent it, before translation (spec Section 8.1).
+			if _, err := r.record.Add(agent.name, event); err != nil {
+				return
+			}
+			for j := range r.agents {
 				if j != idx {
-					// Clone per target so each gets its own task/context IDs.
-					targetReq := cloneRequestForAgent(relayReq, &r.agents[j])
+					other := &r.agents[j] // not a copy: its task ID is written by another goroutine
+					// Clone per target; its sender sets the target's task/context IDs.
+					targetReq := cloneRequest(relayReq)
 					if r.debug {
 						output <- fmt.Sprintf("[relay] %s → %s (%s)", agent.name, other.name, eventKind(event))
 					}
@@ -265,13 +304,12 @@ func extractArtifactText(artifact *a2a.Artifact) string {
 	return strings.Join(parts, " ")
 }
 
-// cloneRequestForAgent copies a relay request and stamps it with the target
-// agent's task ID and context ID so each target gets an independent struct.
-func cloneRequestForAgent(src *a2a.SendMessageRequest, target *agentClient) *a2a.SendMessageRequest {
+// cloneRequest copies a relay request with a new message ID, so that each target
+// gets an independent struct. The target's sender sets its task and context IDs
+// when it sends the copy: the target's task may not be known yet when it is queued.
+func cloneRequest(src *a2a.SendMessageRequest) *a2a.SendMessageRequest {
 	msgCopy := *src.Message
 	msgCopy.ID = a2a.NewMessageID()
-	msgCopy.TaskID = target.taskID
-	msgCopy.ContextID = target.contextID
 	return &a2a.SendMessageRequest{Message: &msgCopy}
 }
 
@@ -364,6 +402,12 @@ func main() {
 	})
 	debug := fs.Bool("debug", false, `Print relay hop lines and verbose diagnostics`)
 	output := fs.String("output", "text", `Output format: "text" (default) or "jsonl"`)
+	visibilityFlag := fs.String("visibility", "private", `Who can read the session record: "private" (default), "observable" or "published"`)
+	observeAddr := fs.String("observe-addr", "", `Serve the session record to allowed observers on this address, e.g. 127.0.0.1:8090`)
+	observersFile := fs.String("observers-file", "", `File of allowed observers, one "<name> <token>" per line (needs --observe-addr)`)
+	recordPath := fs.String("record", "", `Also write the session record to this file as JSON Lines`)
+	clientName := fs.String("client-name", "client", `message-sender of your messages`)
+	relayName := fs.String("relay-name", "relay", `message-sender of the relay's own notes in the record`)
 
 	args := os.Args[1:]
 	if len(args) > 0 && args[0] == "collaborate" {
@@ -379,6 +423,34 @@ func main() {
 
 	if len(agentCards) == 0 {
 		fmt.Fprintln(os.Stderr, "error: at least one --agent-card is required")
+		os.Exit(1)
+	}
+
+	visibility, err := parseVisibility(*visibilityFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: --%v\n", err)
+		os.Exit(1)
+	}
+	var observers []observer
+	switch {
+	case *observeAddr == "" && *observersFile != "":
+		fmt.Fprintln(os.Stderr, "error: --observers-file needs --observe-addr")
+		os.Exit(1)
+	case *observeAddr != "" && visibility == VisibilityPrivate:
+		fmt.Fprintln(os.Stderr, `error: a private session has no observers; use --visibility observable or published`)
+		os.Exit(1)
+	case *observeAddr != "":
+		if *observersFile == "" {
+			fmt.Fprintln(os.Stderr, "error: --observe-addr needs --observers-file")
+			os.Exit(1)
+		}
+		if observers, err = loadObservers(*observersFile); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+	}
+	if *clientName == "" || *relayName == "" || *clientName == *relayName {
+		fmt.Fprintln(os.Stderr, "error: --client-name and --relay-name must be set and differ")
 		os.Exit(1)
 	}
 
@@ -403,6 +475,10 @@ func main() {
 			os.Exit(1)
 		}
 
+		if card.Name == *relayName || card.Name == *clientName {
+			fmt.Fprintf(os.Stderr, "error: agent %q has the name of the relay or the client; the record must tell them apart\n", card.Name)
+			os.Exit(1)
+		}
 		agents = append(agents, agentClient{
 			name:      card.Name,
 			client:    client,
@@ -412,13 +488,53 @@ func main() {
 	}
 
 	relay := NewRelay(ctx, agents, *debug, *output)
+	relay.visibility = visibility
+	relay.clientName = *clientName
+	var recordFile *os.File
+	if *recordPath != "" {
+		if recordFile, err = os.OpenFile(*recordPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600); err != nil {
+			fmt.Fprintf(os.Stderr, "error: --record: %v\n", err)
+			os.Exit(1)
+		}
+		defer recordFile.Close()
+		relay.record = NewRecord(*relayName, recordFile)
+	} else {
+		relay.record = NewRecord(*relayName, nil)
+	}
+
+	if *observeAddr != "" {
+		srv := &http.Server{
+			Addr:              *observeAddr,
+			Handler:           &observerServer{rec: relay.record, visibility: visibility, observers: observers},
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+		go func() {
+			if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				fmt.Fprintf(os.Stderr, "observer server: %v\n", err)
+				relay.cancel()
+			}
+		}()
+		defer srv.Close()
+		fmt.Fprintf(os.Stderr, "[System]: session record for %d observer(s) at http://%s/record (visibility %s)\n", len(observers), *observeAddr, visibility)
+	}
 
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 
-	go relay.Run(initialMsg)
+	done := make(chan struct{})
+	go func() {
+		relay.Run(initialMsg)
+		close(done)
+	}()
 
-	<-sigChan
+	select {
+	case <-sigChan:
+	case <-relay.ctx.Done():
+	}
 	fmt.Println("\nClosing session...")
 	relay.cancel()
+	select { // let the record get its last note and the observers their last entries
+	case <-done:
+	case <-time.After(5 * time.Second):
+	}
 }
