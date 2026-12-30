@@ -31,6 +31,8 @@ type Relay struct {
 	cancel context.CancelFunc
 	debug  bool
 	output string // "text" or "jsonl"
+
+	senders sync.WaitGroup // the goroutines that send queued items to each agent
 }
 
 type agentClient struct {
@@ -83,21 +85,20 @@ func (r *Relay) Run(initialMsg string) {
 	}()
 
 	<-r.ctx.Done()
-	close(output)
+	// Wait for the agent readers and senders before closing output: they may still write to it.
 	wg.Wait()
+	r.senders.Wait()
+	close(output)
 }
 
 func (r *Relay) Broadcast(text string) {
-	for _, agent := range r.agents {
-		req := &a2a.SendMessageRequest{
-			Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart(text)),
-		}
-		if agent.taskID != "" {
-			req.Message.TaskID = agent.taskID
-		}
-		if agent.contextID != "" {
-			req.Message.ContextID = agent.contextID
-		}
+	for i := range r.agents {
+		agent := &r.agents[i] // not a copy: its task ID is written by another goroutine
+		// The agent's task and context IDs are set when the item is sent (see readAndRelay).
+		msg := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart(text))
+		// Section 5.2: every item delivered to an agent carries message-sender.
+		msg.Metadata = map[string]any{sharedTaskExt: map[string]any{"message-sender": "client"}}
+		req := &a2a.SendMessageRequest{Message: msg}
 		select {
 		case agent.queue <- req:
 		case <-r.ctx.Done():
@@ -116,14 +117,24 @@ func (r *Relay) readAndRelay(idx int, output chan<- string) {
 		return
 	}
 
+	r.senders.Add(1)
 	go func() {
-		<-agent.taskReady
+		defer r.senders.Done()
+		select {
+		case <-agent.taskReady:
+		case <-r.ctx.Done():
+			return
+		}
+		// Written by this agent's reader before it closed taskReady, so safe to read now.
+		// Items queued before the task was known get the right IDs here, at send time.
+		taskID, contextID := r.agents[idx].taskID, r.agents[idx].contextID
 		for {
 			select {
 			case req := <-agent.queue:
-				// task ID and context ID are already set correctly at enqueue time
+				req.Message.TaskID = taskID
+				req.Message.ContextID = contextID
 				_, err := agent.client.SendMessage(r.ctx, req)
-				if err != nil {
+				if err != nil && r.ctx.Err() == nil {
 					output <- fmt.Sprintf("[System]: relay error to %s: %v", agent.name, err)
 				}
 			case <-r.ctx.Done():
@@ -139,7 +150,7 @@ func (r *Relay) readAndRelay(idx int, output chan<- string) {
 			return
 		}
 
-		if task, ok := event.(*a2a.Task); ok {
+		if task, ok := event.(*a2a.Task); ok && r.agents[idx].taskID == "" {
 			r.agents[idx].taskID = task.ID
 			r.agents[idx].contextID = task.ContextID
 			close(agent.taskReady)
@@ -158,10 +169,11 @@ func (r *Relay) readAndRelay(idx int, output chan<- string) {
 
 		relayReq := translateEventToRequest(event, agent.name)
 		if relayReq != nil {
-			for j, other := range r.agents {
+			for j := range r.agents {
 				if j != idx {
-					// Clone per target so each gets its own task/context IDs.
-					targetReq := cloneRequestForAgent(relayReq, &r.agents[j])
+					other := &r.agents[j] // not a copy, for the same reason
+					// Clone per target; its sender sets the target's task/context IDs.
+					targetReq := cloneRequest(relayReq)
 					if r.debug {
 						output <- fmt.Sprintf("[relay] %s → %s (%s)", agent.name, other.name, eventKind(event))
 					}
@@ -265,13 +277,12 @@ func extractArtifactText(artifact *a2a.Artifact) string {
 	return strings.Join(parts, " ")
 }
 
-// cloneRequestForAgent copies a relay request and stamps it with the target
-// agent's task ID and context ID so each target gets an independent struct.
-func cloneRequestForAgent(src *a2a.SendMessageRequest, target *agentClient) *a2a.SendMessageRequest {
+// cloneRequest copies a relay request with a new message ID, so that each target
+// gets an independent struct. The target's sender sets its task and context IDs
+// when it sends the copy: the target's task may not be known yet when it is queued.
+func cloneRequest(src *a2a.SendMessageRequest) *a2a.SendMessageRequest {
 	msgCopy := *src.Message
 	msgCopy.ID = a2a.NewMessageID()
-	msgCopy.TaskID = target.taskID
-	msgCopy.ContextID = target.contextID
 	return &a2a.SendMessageRequest{Message: &msgCopy}
 }
 
